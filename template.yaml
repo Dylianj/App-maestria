@@ -1,0 +1,706 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Plataforma de Gestión y Seguimiento de Cursos Preparatorios de Maestrías — UIDE
+  (maestrias-uide-cloud). Arquitectura 100% AWS Serverless sin RDS ni NAT Gateway en plantilla.
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, staging, dev]
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: ID de la VPC donde reside Amazon RDS PostgreSQL 16.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: 2 subredes privadas/aisladas de la VPC para ejecutar las 6 Lambdas (sin NAT Gateway).
+  RdsSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security Group existente de Amazon RDS PostgreSQL 16.
+  RdsHost:
+    Type: String
+    Description: Endpoint de conexión del clúster o instancia RDS PostgreSQL 16.
+  RdsPort:
+    Type: Number
+    Default: 5432
+  RdsDbName:
+    Type: String
+    Default: maestrias_uide
+  RdsUser:
+    Type: String
+  RdsPassword:
+    Type: String
+    NoEcho: true
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Secreto HMAC-SHA256 de al menos 32 caracteres para firma de JWT (30 min).
+  EvidencesBucketName:
+    Type: String
+    Description: Nombre del bucket S3 privado existente para documentos personales y evidencias.
+  FrontendOrigin:
+    Type: String
+    Description: Origen HTTPS exacto de CloudFront permitido en CORS (ej. https://d1234abcd.cloudfront.net).
+  SesFromEmail:
+    Type: String
+    Description: Dirección de correo verificada en Amazon SES para remitente institucional.
+  SesEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Habilita o desactiva el envío real por Amazon SES (siempre no bloqueante).
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures:
+      - x86_64
+    Timeout: 25
+    MemorySize: 256
+    Layers:
+      - !Ref SharedLayer
+    VpcConfig:
+      SecurityGroupIds:
+        - !Ref LambdaSecurityGroup
+      SubnetIds: !Ref SubnetIds
+    Environment:
+      Variables:
+        NODE_ENV: production
+        STAGE_NAME: !Ref StageName
+        RDS_HOST: !Ref RdsHost
+        RDS_PORT: !Ref RdsPort
+        RDS_DB_NAME: !Ref RdsDbName
+        RDS_USER: !Ref RdsUser
+        RDS_PASSWORD: !Ref RdsPassword
+        JWT_SECRET: !Ref JwtSecret
+        EVIDENCES_BUCKET_NAME: !Ref EvidencesBucketName
+        FRONTEND_ORIGIN: !Ref FrontendOrigin
+        SES_FROM_EMAIL: !Ref SesFromEmail
+        SES_ENABLED: !Ref SesEnabled
+
+Resources:
+  # ==========================================================================
+  # 1. NETWORKING: SECURITY GROUP DE LAMBDAS + INGRESS AUTOMÁTICO A RDS (5432)
+  # ==========================================================================
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security Group para las 6 funciones Lambda de maestrias-uide-cloud
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Permite trafico saliente hacia RDS, S3 VPC Gateway Endpoint y SES
+
+  RdsIngressFromLambdas:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref LambdaSecurityGroup
+      Description: Autoriza acceso TCP 5432 a RDS exclusivamente desde LambdaSecurityGroup
+
+  # ==========================================================================
+  # 2. API GATEWAY HTTP API v2.0 (CORS ESTRICTO A CLOUDFRONT)
+  # ==========================================================================
+  MaestriasHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref StageName
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref FrontendOrigin
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        ExposeHeaders:
+          - X-Renewed-Token
+        MaxAge: 600
+
+  # ==========================================================================
+  # 3. LAMBDA LAYER COMPARTIDO (/opt/nodejs/src/*.mjs y /opt/nodejs/node_modules)
+  # ==========================================================================
+  SharedLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub maestrias-shared-layer-${StageName}
+      Description: Dependencias pg/AWS SDK y utilidades compartidas db, auth, http y risk
+      ContentUri: backend/layers/shared/nodejs
+      CompatibleRuntimes:
+        - nodejs20.x
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: nodejs20.x
+
+  # ==========================================================================
+  # 4. 6 ROLES IAM CON MÍNIMO PRIVILEGIO POR DOMINIO
+  # ==========================================================================
+  AuthUsersRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub maestrias-auth-users-role-${StageName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: SesRegistrationNotification
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: '*'
+
+  ProgramsCoursesRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub maestrias-programs-courses-role-${StageName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+
+  EvidencesS3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub maestrias-evidences-s3-role-${StageName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: S3PrivateEvidencesAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub arn:aws:s3:::${EvidencesBucketName}/personal/*
+                  - !Sub arn:aws:s3:::${EvidencesBucketName}/evidences/*
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: '*'
+
+  TrackingRiskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub maestrias-tracking-risk-role-${StageName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: SesFollowupNotification
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: '*'
+
+  AlertsNotificationsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub maestrias-alerts-notifications-role-${StageName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: SesAlertsDelivery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: '*'
+
+  DashboardReportsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub maestrias-dashboard-reports-role-${StageName}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+
+  # ==========================================================================
+  # 5. 6 FUNCIONES LAMBDA INDEPENDIENTES POR DOMINIO (NODE.JS 20 ESM)
+  # ==========================================================================
+  AuthUsersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub maestrias-auth-users-${StageName}
+      CodeUri: backend/functions/maestrias-auth-users-prod
+      Handler: index.handler
+      Role: !GetAtt AuthUsersRole.Arn
+      Events:
+        GetCatalogs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/catalogs
+            Method: GET
+        BootstrapStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/bootstrap-status
+            Method: GET
+        BootstrapAdmin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/bootstrap-admin
+            Method: POST
+        Register:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/register
+            Method: POST
+        Login:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/login
+            Method: POST
+        Refresh:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/refresh
+            Method: POST
+        GetMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/me
+            Method: GET
+        UpdateProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/profile
+            Method: PUT
+        ChangePassword:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/auth/password
+            Method: PUT
+        ListUsers:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/users
+            Method: GET
+        CreateUser:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/users
+            Method: POST
+        UpdateUser:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/users/{id}
+            Method: PUT
+        PatchUser:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/users/{id}
+            Method: PATCH
+
+  ProgramsCoursesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub maestrias-programs-courses-${StageName}
+      CodeUri: backend/functions/maestrias-programs-courses-prod
+      Handler: index.handler
+      Role: !GetAtt ProgramsCoursesRole.Arn
+      Events:
+        ListPrograms:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/programs
+            Method: GET
+        CreateProgram:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/programs
+            Method: POST
+        UpdateProgram:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/programs/{id}
+            Method: PUT
+        ListCohorts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/cohorts
+            Method: GET
+        CreateCohort:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/cohorts
+            Method: POST
+        UpdateCohort:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/cohorts/{id}
+            Method: PUT
+        ListCourses:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/courses
+            Method: GET
+        CreateCourse:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/courses
+            Method: POST
+        UpdateCourse:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/courses/{id}
+            Method: PUT
+        ListActivities:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/activities
+            Method: GET
+        CreateActivity:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/activities
+            Method: POST
+        UpdateActivity:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/activities/{id}
+            Method: PUT
+        DeleteActivity:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/activities/{id}
+            Method: DELETE
+        ReplaceCourseActivities:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/courses/{id}/activities
+            Method: PUT
+
+  EvidencesS3Function:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub maestrias-evidences-s3-${StageName}
+      CodeUri: backend/functions/maestrias-evidences-s3-prod
+      Handler: index.handler
+      MemorySize: 512
+      Role: !GetAtt EvidencesS3Role.Arn
+      Events:
+        ListEnrollments:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/enrollments
+            Method: GET
+        CreateEnrollment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/enrollments
+            Method: POST
+        AssignTutor:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/enrollments/{id}/tutor
+            Method: PATCH
+        UpdateEnrollmentStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/enrollments/{id}/status
+            Method: PATCH
+        UploadPersonalDocument:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/documents/upload
+            Method: POST
+        DownloadPersonalDocument:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/documents/download-url
+            Method: POST
+        PresignPersonalUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/documents/presign-upload
+            Method: POST
+        PresignPersonalDownload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/documents/presign-download
+            Method: POST
+        ListEvidences:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/evidences
+            Method: GET
+        UploadEvidence:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/evidences/upload
+            Method: POST
+        PresignEvidenceUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/evidences/presign-upload
+            Method: POST
+        CreateOrUpdateEvidence:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/evidences
+            Method: POST
+        ReviewEvidence:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/evidences/{id}/review
+            Method: PATCH
+        DownloadEvidenceUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/evidences/{id}/download-url
+            Method: GET
+        DownloadEvidenceByKey:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/evidences/download-url
+            Method: POST
+
+  TrackingRiskFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub maestrias-tracking-risk-${StageName}
+      CodeUri: backend/functions/maestrias-tracking-risk-prod
+      Handler: index.handler
+      Role: !GetAtt TrackingRiskRole.Arn
+      Events:
+        ListTrackingEnrollments:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/tracking/enrollments
+            Method: GET
+        GetTrackingDetail:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/tracking/enrollments/{id}
+            Method: GET
+        ListFollowups:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/followups
+            Method: GET
+        CreateFollowup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/followups
+            Method: POST
+        GetRiskConfig:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/config/risk
+            Method: GET
+        UpdateRiskConfig:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/config/risk
+            Method: PUT
+
+  AlertsNotificationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub maestrias-alerts-notifications-${StageName}
+      CodeUri: backend/functions/maestrias-alerts-notifications-prod
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt AlertsNotificationsRole.Arn
+      Events:
+        ListNotifications:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/notifications
+            Method: GET
+        MarkNotificationRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/notifications/{id}/read
+            Method: PATCH
+        RunDeadlineCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/notifications/run-deadline-check
+            Method: POST
+        ManualAlertsRun:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/alerts/run
+            Method: POST
+        DailyDeadlineAlertsSchedule:
+          Type: Schedule
+          Properties:
+            Name: !Sub maestrias-daily-deadline-alerts-${StageName}
+            Description: Disparo diario a las 07:00 America/Guayaquil (12:00 UTC) para alertas 15, 10, 5, 3 y 1 dia
+            Schedule: cron(0 12 * * ? *)
+            Enabled: true
+
+  DashboardReportsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub maestrias-dashboard-reports-${StageName}
+      CodeUri: backend/functions/maestrias-dashboard-reports-prod
+      Handler: index.handler
+      Role: !GetAtt DashboardReportsRole.Arn
+      Events:
+        GetDashboard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/dashboard
+            Method: GET
+        GetTraceability:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/traceability
+            Method: GET
+        GetTraceabilityByEnrollment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/traceability/{enrollmentId}
+            Method: GET
+        ReportIndividual:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/reports/individual/{enrollmentId}
+            Method: GET
+        ReportConsolidated:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/reports/consolidated
+            Method: GET
+        ReportTraceability:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/reports/traceability
+            Method: GET
+        ListAuditLogs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MaestriasHttpApi
+            Path: /api/audit-logs
+            Method: GET
+
+Outputs:
+  ApiEndpoint:
+    Description: URL base de API Gateway HTTP API v2.0
+    Value: !Sub https://${MaestriasHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
+  LambdaSecurityGroupId:
+    Description: Security Group de las funciones Lambda con acceso TCP 5432 a RDS
+    Value: !Ref LambdaSecurityGroup
+  SharedLayerArn:
+    Description: ARN del Lambda Layer compartido
+    Value: !Ref SharedLayer

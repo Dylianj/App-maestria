@@ -1,0 +1,6 @@
+{
+  "name": "UIDE Maestrías — Cursos Preparatorios",
+  "description": "Sistema de gestión, seguimiento académico, trazabilidad y reportes de cursos preparatorios para programas de maestría UIDE.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
